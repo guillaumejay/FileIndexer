@@ -15,7 +15,7 @@ public class BuildFtsQueryTests
     [Fact]
     public void MultipleWords_EachBecomePrefixSearch()
     {
-        Assert.Equal("\"foo\"* \"bar\"*", IndexDbContext.BuildFtsQuery("foo bar"));
+        Assert.Equal("\"foo\"* AND \"bar\"*", IndexDbContext.BuildFtsQuery("foo bar"));
     }
 
     [Fact]
@@ -44,7 +44,7 @@ public class BuildFtsQueryTests
     [Fact]
     public void Pipe_SeparatesAlternatives()
     {
-        Assert.Equal("(\"osr\"* OR \"oldschool\"*) \"box\"*", IndexDbContext.BuildFtsQuery("osr|oldschool box"));
+        Assert.Equal("(\"osr\"* OR \"oldschool\"*) AND \"box\"*", IndexDbContext.BuildFtsQuery("osr|oldschool box"));
     }
 
     [Theory]

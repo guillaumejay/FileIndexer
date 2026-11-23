@@ -66,6 +66,21 @@ public class SearchServiceTests : IDisposable
         Assert.Equal(@"C:\a", Assert.Single(onlyA.Files).Directory);
     }
 
+    // --- Query syntax ------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("osr|oldschool box")]
+    [InlineData("box osr|oldschool")]
+    public async Task SearchAsync_PipeGroupMixedWithWords_RunsAgainstFts5(string query)
+    {
+        var col = await NewCollection("Q");
+        await Insert(File(col, "oldschool box.pdf"), File(col, "osr.pdf"));
+
+        var result = await _search.SearchAsync(query);
+
+        Assert.Equal("oldschool box.pdf", Assert.Single(result.Files).Name);
+    }
+
     // --- Sorting -----------------------------------------------------------------------------
 
     [Fact]

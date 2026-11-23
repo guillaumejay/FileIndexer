@@ -399,7 +399,8 @@ public class IndexDbContext : IDisposable
             else if (alternatives.Count > 1)
                 ftsTerms.Add($"({string.Join(" OR ", alternatives)})");
         }
-        return string.Join(" ", ftsTerms);
+        // Explicit AND: FTS5 rejects implicit AND next to a parenthesized group ("(a OR b) c").
+        return string.Join(" AND ", ftsTerms);
     }
 
     private static readonly Regex NonWord = new(@"[^\p{L}\p{N}]+", RegexOptions.Compiled);
