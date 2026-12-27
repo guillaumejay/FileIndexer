@@ -1,6 +1,10 @@
+using System.Formats.Tar;
+using System.IO.Compression;
 using Microsoft.Extensions.Logging;
 using SharpCompress.Archives;
 using SharpCompress.Common;
+using SharpCompress.Compressors.BZip2;
+using SharpCompress.Compressors.Xz;
 
 namespace FileIndexer.Services;
 
@@ -38,17 +42,16 @@ public class ArchiveService
             _logger.LogInformation("Extracting archive {Path}", archivePath);
             return await Task.Run(() =>
             {
-                using var archive = ArchiveFactory.Open(archivePath);
-                var entries = archive.Entries.Where(e => !e.IsDirectory).ToList();
+                var keys = ReadEntries(archivePath).Select(e => (e.Key, e.IsDirectory)).ToList();
 
-                if (entries.Count == 0)
+                if (keys.All(e => e.IsDirectory))
                 {
                     _logger.LogWarning("Archive is empty: {Path}", archivePath);
                     return ArchiveExtractResult.Failure("L'archive est vide");
                 }
 
                 // Analyze root level structure
-                var singleRootFolder = GetSingleRootFolder(archive);
+                var singleRootFolder = GetSingleRootFolder(keys.Select(e => e.Key));
                 string extractDir;
 
                 if (singleRootFolder != null && !Path.Exists(Path.Combine(archiveDir, singleRootFolder)))
@@ -70,7 +73,7 @@ public class ArchiveService
 
                 var extractedFiles = new List<string>();
 
-                foreach (var entry in archive.Entries)
+                foreach (var entry in ReadEntries(archivePath))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
@@ -80,7 +83,7 @@ public class ArchiveService
                     // Security: prevent path traversal. Resolve the entry against the extraction
                     // dir and require it to stay strictly inside (a sibling like "extract-evil"
                     // does not count as inside "extract").
-                    var fullDest = Path.GetFullPath(Path.Combine(extractDir, entry.Key!));
+                    var fullDest = Path.GetFullPath(Path.Combine(extractDir, entry.Key));
                     if (!PathHelper.IsStrictlyUnder(fullDest, Path.GetFullPath(extractDir)))
                     {
                         _logger.LogWarning(
@@ -95,7 +98,7 @@ public class ArchiveService
 
                     // Write to the already-validated path instead of WriteToDirectory, which would
                     // re-resolve entry.Key itself and bypass the check above.
-                    entry.WriteToFile(fullDest, new ExtractionOptions { Overwrite = true });
+                    entry.WriteTo(fullDest);
 
                     extractedFiles.Add(fullDest);
                 }
@@ -125,16 +128,87 @@ public class ArchiveService
         }
     }
 
-    // Name of the only top-level folder when every entry lives under it, otherwise null.
-    private static string? GetSingleRootFolder(IArchive archive)
-    {
-        var rootEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    // WriteTo is only valid while the entry is the current one of the enumeration.
+    private readonly record struct ArchiveItem(string Key, bool IsDirectory, Action<string> WriteTo);
 
+    private IEnumerable<ArchiveItem> ReadEntries(string archivePath)
+    {
+        // Tars go through .NET's reader: SharpCompress does not see through the compression, and
+        // extracts PAX metadata as if they were files.
+        if (IsTar(archivePath)) return ReadTarEntries(archivePath);
+
+        return IsCompressedStream(archivePath)
+            ? [new ArchiveItem(GetArchiveNameWithoutExtension(archivePath), false, path => DecompressTo(archivePath, path))]
+            : ReadArchiveEntries(archivePath);
+    }
+
+    private static IEnumerable<ArchiveItem> ReadArchiveEntries(string archivePath)
+    {
+        var options = new ExtractionOptions { Overwrite = true };
+        using var archive = ArchiveFactory.Open(archivePath);
         foreach (var entry in archive.Entries)
         {
-            var key = entry.Key?.Replace('\\', '/').TrimStart('/');
-            if (string.IsNullOrEmpty(key)) continue;
+            yield return new ArchiveItem(entry.Key ?? "", entry.IsDirectory, path => entry.WriteToFile(path, options));
+        }
+    }
 
+    private IEnumerable<ArchiveItem> ReadTarEntries(string archivePath)
+    {
+        using var file = File.OpenRead(archivePath);
+        using var stream = Decompress(file, archivePath);
+        using var reader = new TarReader(stream);
+        while (reader.GetNextEntry() is { } entry)
+        {
+            switch (entry.EntryType)
+            {
+                case TarEntryType.Directory:
+                case TarEntryType.RegularFile or TarEntryType.V7RegularFile or TarEntryType.ContiguousFile:
+                    yield return new ArchiveItem(entry.Name, entry.EntryType == TarEntryType.Directory,
+                        path => entry.ExtractToFile(path, overwrite: true));
+                    break;
+                case TarEntryType.GlobalExtendedAttributes:
+                    break;
+                default:
+                    // Links could lead outside the extraction folder.
+                    _logger.LogWarning("Skipped {Type} entry {Entry} in {Archive}", entry.EntryType, entry.Name, archivePath);
+                    break;
+            }
+        }
+    }
+
+    private static bool IsTar(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".tar" or ".tgz" or ".tbz2" or ".txz"
+        || (IsCompressedStream(path) && Path.GetExtension(Path.GetFileNameWithoutExtension(path)).Equals(".tar", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsCompressedStream(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".gz" or ".bz2" or ".xz";
+
+    // The content once decompressed (as is for a plain .tar). The caller disposes file as well:
+    // XZStream leaves it open.
+    private static Stream Decompress(Stream file, string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".gz" or ".tgz" => new GZipStream(file, CompressionMode.Decompress),
+        ".bz2" or ".tbz2" => new BZip2Stream(file, SharpCompress.Compressors.CompressionMode.Decompress, true),
+        ".xz" or ".txz" => new XZStream(file),
+        _ => file
+    };
+
+    private static void DecompressTo(string archivePath, string destination)
+    {
+        using var file = File.OpenRead(archivePath);
+        using var source = Decompress(file, archivePath);
+        using var target = File.Create(destination);
+        source.CopyTo(target);
+    }
+
+    // Name of the only top-level folder when every entry lives under it, otherwise null.
+    private static string? GetSingleRootFolder(IEnumerable<string> entryKeys)
+    {
+        var keys = entryKeys.Select(k => k.Replace('\\', '/').TrimStart('/')).Where(k => k.Length > 0).ToList();
+        var rootEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var key in keys)
+        {
             var firstSegment = key.Split('/')[0];
             rootEntries.Add(firstSegment);
 
@@ -146,11 +220,7 @@ public class ArchiveService
         if (rootEntries.Count == 1)
         {
             var root = rootEntries.First();
-            var isFolder = archive.Entries.Any(e =>
-            {
-                var key = e.Key?.Replace('\\', '/').TrimStart('/');
-                return key != null && key.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase);
-            });
+            var isFolder = keys.Any(k => k.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase));
             return isFolder ? root : null;
         }
 

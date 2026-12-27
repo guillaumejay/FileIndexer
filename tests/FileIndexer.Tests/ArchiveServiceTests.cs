@@ -1,3 +1,4 @@
+using System.Formats.Tar;
 using System.IO.Compression;
 using FileIndexer.Services;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -74,6 +75,41 @@ public class ArchiveServiceTests
         Assert.Equal(1, result.FileCount); // only the safe entry
         Assert.True(File.Exists(Path.Combine(box, "data", "keep.txt")));
         Assert.False(File.Exists(Path.Combine(box, "data-evil", "escape.txt")));
+    }
+
+    [Theory]
+    [InlineData("bundle.tar.gz")]
+    [InlineData("bundle.tgz")]
+    public async Task ExtractSmartAsync_CompressedTar_ExtractsItsFiles(string name)
+    {
+        using var temp = new TempDir();
+        var src = Path.Combine(temp.Path, "src");
+        Directory.CreateDirectory(Path.Combine(src, "sub"));
+        File.WriteAllText(Path.Combine(src, "hello.txt"), "hello");
+        File.WriteAllText(Path.Combine(src, "sub", "world.txt"), "world");
+        var archive = Path.Combine(temp.Path, name);
+        using (var gzip = new GZipStream(File.Create(archive), CompressionMode.Compress))
+            TarFile.CreateFromDirectory(src, gzip, includeBaseDirectory: false);
+
+        var result = await NewService().ExtractSmartAsync(archive);
+
+        Assert.True(result.IsSuccess, result.ErrorMessage);
+        Assert.Equal("world", File.ReadAllText(Path.Combine(temp.Path, "bundle", "sub", "world.txt")));
+        Assert.Equal(2, result.FileCount);
+    }
+
+    [Fact]
+    public async Task ExtractSmartAsync_GzipWithoutStoredName_UsesTheArchiveName()
+    {
+        using var temp = new TempDir();
+        var archive = Path.Combine(temp.Path, "notes.txt.gz");
+        using (var writer = new StreamWriter(new GZipStream(File.Create(archive), CompressionMode.Compress)))
+            writer.Write("hello");
+
+        var result = await NewService().ExtractSmartAsync(archive);
+
+        Assert.True(result.IsSuccess, result.ErrorMessage);
+        Assert.Equal("notes.txt", Path.GetFileName(Assert.Single(result.ExtractedFiles)));
     }
 
     private sealed class TempDir : IDisposable
