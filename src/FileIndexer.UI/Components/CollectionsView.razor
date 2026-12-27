@@ -317,10 +317,13 @@
 
     private async Task CleanEmptyFolders(Collection collection)
     {
+        if (!await Feedback.ConfirmAsync("Clean empty folders",
+                $"Permanently delete every empty folder in \"{collection.Name}\"?", "Delete", danger: true)) return;
+
         EmptyFolderCleanResult? result = null;
         var outcome = await Feedback.RunOperationAsync($"Cleaning empty folders in \"{collection.Name}\"", async _ =>
             {
-                result = await fs!.Files.CleanEmptyFoldersAsync(collection.Paths.Select(p => p.Path));
+                result = await fs!.Files.CleanEmptyFoldersAsync(collection.Paths.Select(p => p.Path), collection.GetExcludedDirectoryList());
                 return OperationResult.Success();
             },
             () => result!.DeletedFolders.Count == 0 ? "No empty folders found" : $"{UiFormat.Count(result.DeletedFolders.Count, "empty folder")} deleted");

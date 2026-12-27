@@ -466,15 +466,140 @@ public class FileOperationsServiceTests : IDisposable
         Assert.Empty(await _db.GetOperationCountsAsync(DateTime.UtcNow.AddMinutes(1)));
     }
 
+    // --- Data-loss regressions ---------------------------------------------------------------
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Replace_FolderHoldingTheSource_IsRefused(bool move)
+    {
+        await InitCollection();
+        var outer = Dir("Foo");
+        var inner = Dir(Path.Combine("Foo", "Foo"));
+        WriteFile(inner, "a.txt");
+        var id = await IndexTree(inner);
+        var replace = Always(ConflictResolution.Replace);
+
+        var result = move
+            ? await NewService().MoveFilesAsync([id], _root, replace)
+            : await NewService().CopyFilesAsync([id], _root, replace);
+
+        Assert.False(result.IsSuccess);
+        Assert.Empty(_trash.Trashed);
+        Assert.True(File.Exists(Path.Combine(outer, "Foo", "a.txt")));
+    }
+
+    [Theory]
+    [InlineData("..")]
+    [InlineData(".")]
+    public async Task Rename_ToRelativeName_IsRefused(string newName)
+    {
+        await InitCollection();
+        var folder = Dir(Path.Combine("a", "b"));
+        var id = await IndexTree(folder);
+
+        var result = await NewService().RenameFileAsync(id, newName, Always(ConflictResolution.Replace));
+
+        Assert.False(result.IsSuccess);
+        Assert.Empty(_trash.Trashed);
+        Assert.True(Directory.Exists(folder));
+    }
+
+    [Fact]
+    public async Task Delete_WithoutTrash_NeedsExplicitConsent()
+    {
+        await InitCollection();
+        _trash.HasTrashFor = _ => false;
+        var folder = Dir("folder");
+        var readOnly = WriteFile(folder, "inner.txt");
+        File.SetAttributes(readOnly, FileAttributes.ReadOnly);
+        var id = await IndexTree(folder);
+
+        var refused = await NewService().DeleteFilesAsync([id]);
+        Assert.False(refused.IsSuccess);
+        Assert.True(File.Exists(readOnly));
+
+        var agreed = await NewService().DeleteFilesAsync([id], allowPermanent: true);
+        Assert.True(agreed.IsSuccess, agreed.ErrorMessage);
+        Assert.False(Directory.Exists(folder));
+        Assert.Empty(_trash.Trashed);
+        Assert.Empty(await AllIndexed());
+    }
+
+    [Fact]
+    public async Task Delete_AllowPermanent_StillUsesTheTrashWhenThereIsOne()
+    {
+        await InitCollection();
+        var file = WriteFile(Dir("src"), "a.txt");
+        var ids = await Index(file);
+
+        await NewService().DeleteFilesAsync(ids, allowPermanent: true);
+
+        Assert.Equal(file, Assert.Single(_trash.Trashed));
+    }
+
+    [Fact]
+    public async Task CleanEmptyFolders_KeepsRootToolFoldersAndExcluded()
+    {
+        var empty = Dir(Path.Combine("lib", "empty", "nested"));
+        var refs = Dir(Path.Combine("lib", "repo", ".git", "refs", "heads"));
+        var bare = Dir(Path.Combine("lib", "bare.git", "refs"));
+        var excluded = Dir(Path.Combine("lib", "skipme"));
+        var emptyRoot = Dir("emptyroot");
+
+        var result = await NewService().CleanEmptyFoldersAsync([Path.Combine(_root, "lib"), emptyRoot], ["skipme"]);
+
+        Assert.Equal([empty, Path.GetDirectoryName(empty)!], result.DeletedFolders);
+        Assert.Equal(0, result.ErrorCount);
+        Assert.All([refs, bare, excluded, emptyRoot], d => Assert.True(Directory.Exists(d), d));
+    }
+
+    [WindowsOnlyFact]
+    public async Task Move_FolderWithFileInUse_LeavesTheSourceWhole()
+    {
+        await InitCollection();
+        var folder = Dir("busy");
+        WriteFile(folder, "1.txt");
+        var locked = WriteFile(folder, "2.txt");
+        var dest = Dir("dest");
+        var id = await IndexTree(folder);
+
+        using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = await NewService().MoveFilesAsync([id], dest, NeverConflict);
+            Assert.False(result.IsSuccess);
+        }
+
+        Assert.Equal(2, Directory.GetFiles(folder).Length);
+        Assert.Empty(Directory.GetFileSystemEntries(dest));
+    }
+
+    [Fact]
+    public async Task Copy_IsIndexedWhereItLands()
+    {
+        var (src, library, outside) = (Dir("src"), Dir("library"), Dir("outside"));
+        _collectionId = (await _db.CreateCollectionAsync("src", null, paths: [src])).Id;
+        var libraryId = (await _db.CreateCollectionAsync("library", null, paths: [library])).Id;
+        var ids = await Index(WriteFile(src, "a.txt"));
+
+        await NewService().CopyFilesAsync(ids, library, NeverConflict);
+        await NewService().CopyFilesAsync(ids, outside, NeverConflict);
+
+        Assert.Equal(libraryId, (await _db.GetFileByPathAsync(Path.Combine(library, "a.txt")))?.CollectionId);
+        Assert.Null(await _db.GetFileByPathAsync(Path.Combine(outside, "a.txt")));
+    }
+
     private sealed class FakeTrashService : ITrashService
     {
+        public Func<string, bool> HasTrashFor { get; set; } = _ => true;
+        public bool HasTrash(string path) => HasTrashFor(path);
         public List<string> Trashed { get; } = new();
         public Func<string, bool>? FailFor { get; set; }
         public bool IsSupported => true;
 
         public Task<OperationResult> MoveToTrashAsync(string path)
         {
-            if (FailFor?.Invoke(path) == true)
+            if (FailFor?.Invoke(path) == true || !HasTrash(path))
             {
                 return Task.FromResult(OperationResult.Failure($"trash refused {path}"));
             }

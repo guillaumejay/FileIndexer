@@ -60,7 +60,8 @@ dotnet build -t:Run -f net10.0-android src/FileIndexer.Maui
 
 `FileIndexer.Mcp` exposes an existing index to MCP clients over stdio: `search_files`,
 `search_dirs`, `list_dir` (with file counts per folder), `rescan` (incremental, limited to a
-folder), `move`, `rename`, `delete` (recycle bin) and `index_status`. File operations keep the
+folder), `move`, `rename`, `delete` (recycle bin; refused on network and USB drives, which have
+none) and `index_status`. File operations keep the
 index in step, including moves from one collection to another. Every move, rename, copy and
 delete (from the MCP server, Web or MAUI) is journaled in the `operations` table of the database;
 `index_status` reports the counts. Publish it outside the repo so rebuilding does not lock the

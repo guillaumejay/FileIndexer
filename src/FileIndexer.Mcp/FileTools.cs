@@ -13,7 +13,7 @@ namespace FileIndexer.Mcp;
 public sealed class FileTools(IndexDbContext db, IndexPaths locations, FileOperationsService files)
 {
     private const string IfExistsHelp =
-        "When the target name is taken: \"skip\" (default), \"keep_both\" (adds \" (1)\") or \"replace\" (a replaced folder goes to the recycle bin).";
+        "When the target name is taken: \"skip\" (default), \"keep_both\" (adds \" (1)\") or \"replace\" (a replaced file is overwritten for good; a replaced folder goes to the recycle bin, and is refused on drives without one).";
 
     [McpServerTool(Name = "move", Destructive = true)]
     [Description("Moves files or folders into a folder, on disk and in the index (also from one collection to another). One result line per item.")]
@@ -41,7 +41,7 @@ public sealed class FileTools(IndexDbContext db, IndexPaths locations, FileOpera
     }
 
     [McpServerTool(Name = "delete", Destructive = true)]
-    [Description("Sends files or folders to the recycle bin (recoverable) and removes them from the index. One result line per item.")]
+    [Description("Sends files or folders to the recycle bin (recoverable) and removes them from the index. Refused on drives without a recycle bin (network, USB). One result line per item.")]
     public Task<string> Delete([Description("Files or folders to delete.")] string[] paths) =>
         EachAsync(paths, async item => Outcome(await files.DeleteFilesAsync([item.Id]), "sent to the recycle bin"));
 

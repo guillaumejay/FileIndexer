@@ -382,12 +382,14 @@ public class IndexDbContext : IDisposable
     // - "a|b" matches either alternative.
     // - "&" also matches its spelled-out forms, both ways: "d&d" = "dnd" = "d and d".
     // Tokens are letters/digits only, so they never contain a double quote to escape.
+    // Accents are composed first: text pasted from macOS holds them as separate characters,
+    // which would split the word.
     // Returns an empty string when the input yields no usable tokens (e.g. only punctuation),
     // so callers can avoid issuing an invalid empty MATCH.
     internal static string BuildFtsQuery(string query)
     {
         var ftsTerms = new List<string>();
-        foreach (var term in query.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        foreach (var term in query.Normalize().Split(' ', StringSplitOptions.RemoveEmptyEntries))
         {
             var alternatives = term.Split('|', StringSplitOptions.RemoveEmptyEntries)
                 .SelectMany(TermExpressions)
@@ -601,16 +603,14 @@ public class IndexDbContext : IDisposable
         // A row leaves its collection when none of the collection's folders holds the destination
         // (moving from "to sort" into the library). It goes to the collection whose folder does,
         // or is dropped when there is none. Collections without folders keep their rows.
-        var roots = (await connection.QueryAsync<(long CollectionId, string Path)>(
-            "SELECT collection_id, path FROM collection_paths", transaction: tx)).ToList();
-        var holders = roots.Where(r => PathHelper.IsSameOrUnder(newPath, r.Path)).ToList();
+        var (roots, holders) = await GetHoldersAsync(connection, newPath, tx);
         var leaving = roots.Select(r => r.CollectionId).Except(holders.Select(h => h.CollectionId)).ToList();
         if (leaving.Count > 0)
         {
             p.Add("Leaving", leaving);
             if (holders.Count > 0)
             {
-                p.Add("Owner", holders.MaxBy(h => h.Path.Length).CollectionId);
+                p.Add("Owner", ClosestHolder(holders));
                 // OR IGNORE: a row the owner already has at that path wins over the moved copy.
                 await connection.ExecuteAsync(
                     $"UPDATE OR IGNORE files SET collection_id = @Owner WHERE {destination} AND collection_id IN @Leaving", p, tx);
@@ -618,6 +618,28 @@ public class IndexDbContext : IDisposable
             await connection.ExecuteAsync($"DELETE FROM files WHERE {destination} AND collection_id IN @Leaving", p, tx);
         }
         tx.Commit();
+    }
+
+    // Every collection folder, and those that hold the path.
+    private static async Task<(List<(long CollectionId, string Path)> Roots, List<(long CollectionId, string Path)> Holders)> GetHoldersAsync(
+        SqliteConnection connection, string path, SqliteTransaction? tx = null)
+    {
+        var roots = (await connection.QueryAsync<(long CollectionId, string Path)>(
+            "SELECT collection_id, path FROM collection_paths", transaction: tx)).ToList();
+        return (roots, roots.Where(r => PathHelper.IsSameOrUnder(path, r.Path)).ToList());
+    }
+
+    private static long ClosestHolder(List<(long CollectionId, string Path)> holders) =>
+        holders.MaxBy(h => h.Path.Length).CollectionId;
+
+    // Collection a new item at path belongs to: the preferred one when it holds the path (or has
+    // no folders), else the closest one that does, else null.
+    public async Task<int?> GetOwningCollectionIdAsync(string path, int preferredId)
+    {
+        using var connection = CreateConnection();
+        var (roots, holders) = await GetHoldersAsync(connection, path);
+        if (holders.Any(h => h.CollectionId == preferredId) || roots.All(r => r.CollectionId != preferredId)) return preferredId;
+        return holders.Count > 0 ? (int)ClosestHolder(holders) : null;
     }
 
     // Number of files (folders not counted) below each folder, across collections.

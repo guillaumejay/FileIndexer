@@ -85,6 +85,35 @@ public class UiComponentTests : BunitContext
     }
 
     [Fact]
+    public async Task DeleteKey_WithoutTrash_WarnsThenDeletesPermanently()
+    {
+        Configure(fileSystemAccess: true);
+        _trash.Available = false;
+        var col = await SeedAsync();
+        var path = Path.Combine(Path.GetTempPath(), "report.txt");
+        File.WriteAllText(path, "x");
+        try
+        {
+            var dialogs = Render<Dialogs>();
+            var cut = Render<SearchView>(p => p.Add(v => v.Collections, [col]));
+            cut.WaitForElement("tbody tr td.file-name").Click();
+
+            cut.Find(".file-list-container").KeyDown("Delete");
+
+            dialogs.WaitForElement(".modal-overlay");
+            Assert.Contains("PERMANENTLY", dialogs.Markup);
+            Assert.True(File.Exists(path));
+            dialogs.Find(".modal-actions .btn-danger").Click();
+            cut.WaitForAssertion(() => Assert.False(File.Exists(path)));
+            Assert.Empty(_trash.Trashed);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public async Task CollectionsView_WithoutFileSystemAccess_IsReadOnly()
     {
         Configure(fileSystemAccess: false);
@@ -121,6 +150,8 @@ public class UiComponentTests : BunitContext
     {
         public List<string> Trashed { get; } = new();
         public bool IsSupported => true;
+        public bool Available { get; set; } = true;
+        public bool HasTrash(string path) => Available;
 
         public Task<OperationResult> MoveToTrashAsync(string path)
         {

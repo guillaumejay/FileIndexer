@@ -105,6 +105,11 @@ public class FileOperationsService
 
         var directory = Path.GetDirectoryName(file.Path)!;
         var newPath = Path.Combine(directory, newName);
+        // "..", "." and, on Windows, trailing dots or spaces resolve to another path than typed.
+        if (Path.GetFullPath(newPath) != newPath)
+        {
+            return OperationResult.Failure("Ce nom n'est pas valide");
+        }
         if (newPath == file.Path)
         {
             return OperationResult.Success();
@@ -259,20 +264,62 @@ public class FileOperationsService
 
         if (overwrite)
         {
-            await TrashExistingAsync(destPath);
+            await TrashExistingAsync(destPath, item.Path);
         }
 
         try
         {
             Directory.Move(item.Path, destPath);
         }
-        catch (IOException) when (Directory.Exists(item.Path) && !Path.Exists(destPath))
+        catch (IOException ex) when (MayBeCrossVolume(ex, item.Path, destPath) && Directory.Exists(item.Path) && !Path.Exists(destPath))
         {
-            // Directory.Move cannot cross volumes (path roots say nothing about mount points on
-            // Unix): copy, then remove the source.
-            await Task.Run(() => CopyDirectory(item.Path, destPath));
-            Directory.Delete(item.Path, recursive: true);
+            // Directory.Move cannot cross volumes: copy, then remove the source.
+            await Task.Run(() =>
+            {
+                EnsureNoFileInUse(item.Path);
+                CopyNewDirectory(item.Path, destPath);
+                DeleteDirectory(item.Path);
+            });
         }
+    }
+
+    // On Windows, any other failure (a file in use, access denied) must surface: falling back to
+    // copy + delete would leave the source half deleted. Elsewhere path roots say nothing about
+    // mount points, so the fallback is always tried.
+    private static bool MayBeCrossVolume(IOException ex, string source, string destination)
+    {
+        const int notSameDevice = unchecked((int)0x80070011);
+        return !OperatingSystem.IsWindows()
+            || ex.HResult == notSameDevice
+            || !PathHelper.AreSame(Path.GetPathRoot(source)!, Path.GetPathRoot(destination)!);
+    }
+
+    // Checked before a copy + delete: a file in use would only fail once others are deleted.
+    private static void EnsureNoFileInUse(string directory)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*", WholeTree))
+        {
+            using var _ = file.Open(FileMode.Open, FileAccess.Read, FileShare.None);
+        }
+    }
+
+    // Everything below a folder, without following links out of it.
+    private static readonly EnumerationOptions WholeTree = new()
+    {
+        RecurseSubdirectories = true,
+        IgnoreInaccessible = false,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
+    // Directory.Delete stops halfway on the first read-only file (Git objects, for instance).
+    private static void DeleteDirectory(string directory)
+    {
+        foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*", WholeTree))
+        {
+            if (file.IsReadOnly) file.IsReadOnly = false;
+        }
+        Directory.Delete(directory, recursive: true);
     }
 
     private async Task CopyOnDiskAsync(IndexedFile item, string destPath, bool overwrite)
@@ -285,18 +332,38 @@ public class FileOperationsService
 
         if (overwrite)
         {
-            await TrashExistingAsync(destPath);
+            await TrashExistingAsync(destPath, item.Path);
         }
-        await Task.Run(() => CopyDirectory(item.Path, destPath));
+        await Task.Run(() => CopyNewDirectory(item.Path, destPath));
     }
 
     // Replacing a folder discards its whole content: send it to the trash so it can be recovered.
-    private async Task TrashExistingAsync(string path)
+    private async Task TrashExistingAsync(string path, string source)
     {
+        // Moving "Foo/Foo" up onto "Foo": the source would go to the trash with its parent.
+        if (PathHelper.IsSameOrUnder(source, path))
+        {
+            throw new IOException($"Impossible de remplacer {path} : il contient l'élément à placer");
+        }
+
         var result = await _trashService.MoveToTrashAsync(path);
         if (!result.IsSuccess)
         {
             throw new IOException($"Impossible de remplacer {path} : {result.ErrorMessage}");
+        }
+    }
+
+    // destination does not exist yet: a failed copy leaves nothing behind.
+    private static void CopyNewDirectory(string source, string destination)
+    {
+        try
+        {
+            CopyDirectory(source, destination);
+        }
+        catch
+        {
+            try { DeleteDirectory(destination); } catch { /* report the copy failure instead */ }
+            throw;
         }
     }
 
@@ -313,7 +380,8 @@ public class FileOperationsService
         }
     }
 
-    // Indexes the copy in the source's collection (a folder copy brings its whole content).
+    // Indexes the copy (a folder copy brings its whole content) in the source's collection when
+    // it holds the destination, else in the one that does. Outside every collection: not indexed.
     private async Task IndexCopyAsync(IndexedFile source, string destPath, bool overwrite)
     {
         if (overwrite)
@@ -322,14 +390,21 @@ public class FileOperationsService
             await _db.DeletePathsAsync([destPath]);
         }
 
+        if (await _db.GetOwningCollectionIdAsync(destPath, source.CollectionId) is not { } collectionId) return;
+
         IEnumerable<FileSystemInfo> entries = source.IsDirectory
             ? new[] { new DirectoryInfo(destPath) }.Concat(new DirectoryInfo(destPath).EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
             : [new FileInfo(destPath)];
 
-        await _db.BulkUpsertAsync(entries.Select(e => IndexedFile.FromFileSystemInfo(e, source.CollectionId)));
+        await _db.BulkUpsertAsync(entries.Select(e => IndexedFile.FromFileSystemInfo(e, collectionId)));
     }
 
-    public async Task<OperationResult> DeleteFilesAsync(IEnumerable<long> fileIds, Action<int, int, string>? onProgress = null)
+    // False when deleting the path could only be permanent.
+    public bool HasTrash(string path) => _trashService.HasTrash(path);
+
+    // allowPermanent: the user agreed to lose for good the items on drives without a trash;
+    // without it they fail. Items that have a trash always go there.
+    public async Task<OperationResult> DeleteFilesAsync(IEnumerable<long> fileIds, Action<int, int, string>? onProgress = null, bool allowPermanent = false)
     {
         var files = await _db.GetFilesByIdsAsync(fileIds);
         if (files.Count == 0)
@@ -355,7 +430,9 @@ public class FileOperationsService
                 continue;
             }
 
-            var result = await _trashService.MoveToTrashAsync(file.Path);
+            var result = allowPermanent && !HasTrash(file.Path)
+                ? await DeletePermanentlyAsync(file.Path)
+                : await _trashService.MoveToTrashAsync(file.Path);
             await Journal("delete", file.Path, null, result.IsSuccess ? null : result.ErrorMessage ?? "trash failed");
             if (!result.IsSuccess)
             {
@@ -376,8 +453,25 @@ public class FileOperationsService
         return BuildBatchResult("la suppression", trashed, skipped, errors);
     }
 
-    public async Task<EmptyFolderCleanResult> CleanEmptyFoldersAsync(IEnumerable<string> paths)
+    private static Task<OperationResult> DeletePermanentlyAsync(string path) => Task.Run(() =>
     {
+        try
+        {
+            if (Directory.Exists(path)) DeleteDirectory(path);
+            else File.Delete(path);
+            return OperationResult.Success();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return OperationResult.Failure($"Impossible de supprimer : {ex.Message}");
+        }
+    });
+
+    // Removes the empty folders below the given ones, which are kept themselves. Excluded
+    // folders, Git repositories' internals and links are left alone.
+    public async Task<EmptyFolderCleanResult> CleanEmptyFoldersAsync(IEnumerable<string> paths, IEnumerable<string>? excludedDirectories = null)
+    {
+        var excluded = new HashSet<string>(excludedDirectories ?? [], StringComparer.OrdinalIgnoreCase);
         var deletedFolders = new List<string>();
         var errorCount = 0;
 
@@ -388,7 +482,7 @@ public class FileOperationsService
                 if (!Directory.Exists(rootPath))
                     continue;
 
-                CleanEmptyFoldersRecursive(rootPath, deletedFolders, ref errorCount);
+                CleanEmptyFoldersRecursive(rootPath, isRoot: true, excluded, deletedFolders, ref errorCount);
             }
         });
 
@@ -404,14 +498,24 @@ public class FileOperationsService
         };
     }
 
-    private static void CleanEmptyFoldersRecursive(string directory, List<string> deletedFolders, ref int errorCount)
+    // Hidden folders and dot-folders belong to tools (.git, .svn, .vs) that may need their empty
+    // folders; "name.git" is a bare repository.
+    private static bool IsCleanable(DirectoryInfo directory, HashSet<string> excluded) =>
+        !excluded.Contains(directory.Name)
+        && !directory.Name.StartsWith('.')
+        && !directory.Name.EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+        && (directory.Attributes & (FileAttributes.Hidden | FileAttributes.System)) == 0
+        && directory.LinkTarget == null;
+
+    private static void CleanEmptyFoldersRecursive(string directory, bool isRoot, HashSet<string> excluded, List<string> deletedFolders, ref int errorCount)
     {
         try
         {
-            foreach (var subDir in Directory.GetDirectories(directory))
+            foreach (var subDir in new DirectoryInfo(directory).GetDirectories().Where(d => IsCleanable(d, excluded)))
             {
-                CleanEmptyFoldersRecursive(subDir, deletedFolders, ref errorCount);
+                CleanEmptyFoldersRecursive(subDir.FullName, isRoot: false, excluded, deletedFolders, ref errorCount);
             }
+            if (isRoot) return;
 
             // After cleaning subdirectories, check if this directory is now empty
             if (!Directory.EnumerateFileSystemEntries(directory).Any())

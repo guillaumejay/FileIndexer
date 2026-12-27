@@ -614,17 +614,32 @@
 
         var ids = selected.Keys.ToList();
         var what = ids.Count == 1 ? $"\"{selected.Values.First().Name}\"" : UiFormat.Count(ids.Count, "item");
-        if (!await Feedback.ConfirmAsync("Delete", $"Move {what} to the trash?", "Delete", danger: true)) return;
+        var permanent = WithoutTrash(selected.Values);
+        var confirmed = permanent > 0
+            ? await ConfirmPermanentDeleteAsync(permanent, ids.Count)
+            : await Feedback.ConfirmAsync("Delete", $"Move {what} to the trash?", "Delete", danger: true);
+        if (!confirmed) return;
 
-        await RunOperationAsync($"Deleting {UiFormat.Count(ids.Count, "item")}", "Moved to trash",
-            progress => fs!.Files.DeleteFilesAsync(ids, progress));
+        await RunOperationAsync($"Deleting {UiFormat.Count(ids.Count, "item")}", permanent > 0 ? "Deleted" : "Moved to trash",
+            progress => fs!.Files.DeleteFilesAsync(ids, progress, allowPermanent: permanent > 0));
     }
+
+    // Items on a drive without a trash (network, USB): deleting them cannot be undone.
+    private int WithoutTrash(IEnumerable<IndexedFile> files) => files.Count(f => !fs!.Files.HasTrash(f.Path));
+
+    private Task<bool> ConfirmPermanentDeleteAsync(int permanent, int total) =>
+        Feedback.ConfirmAsync("Delete permanently",
+            $"No recycle bin on this drive: {permanent} of {UiFormat.Count(total, "item")} will be PERMANENTLY deleted. This cannot be undone.",
+            "Delete permanently", danger: true);
 
     private async Task Extract(bool deleteAfter)
     {
         CloseContextMenu();
         var archives = selected.Values.Where(f => ArchiveService.IsArchive(f.Name)).ToList();
         if (archives.Count == 0) return;
+
+        var permanent = deleteAfter ? WithoutTrash(archives) : 0;
+        if (permanent > 0 && !await ConfirmPermanentDeleteAsync(permanent, archives.Count)) return;
 
         var label = deleteAfter ? "Extracting and deleting" : "Extracting";
         var count = UiFormat.Count(archives.Count, "archive");
@@ -645,7 +660,7 @@
             // Only archives that extracted cleanly are deleted.
             if (deleteAfter && extractedIds.Count > 0)
             {
-                var deleted = await fs!.Files.DeleteFilesAsync(extractedIds);
+                var deleted = await fs!.Files.DeleteFilesAsync(extractedIds, allowPermanent: permanent > 0);
                 errors.AddRange(deleted.Errors);
             }
 

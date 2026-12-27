@@ -58,6 +58,14 @@ public class TrashServiceTests
         Assert.False(Directory.Exists(dir));
     }
 
+    [WindowsOnlyFact]
+    public void Windows_HasTrash_OnlyOnFixedDrives()
+    {
+        var svc = new WindowsTrashService();
+        Assert.True(svc.HasTrash(Path.Combine(Environment.SystemDirectory, "x.txt")));
+        Assert.False(svc.HasTrash(@"\\server\share\x.txt"));
+    }
+
     // --- MacTrashService ---------------------------------------------------------------------
 
     [Fact]
