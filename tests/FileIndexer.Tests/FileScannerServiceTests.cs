@@ -186,6 +186,93 @@ public class FileScannerServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task SubtreeScan_OfDeletedFolder_RemovesItFromTheIndex()
+    {
+        await InitCollection();
+        Write(Path.Combine("a", "sub", "alpha.txt"));
+        Write("bravo.txt");
+        await NewScanner().ScanCollectionAsync(_collectionId, new[] { _root });
+
+        Directory.Delete(Path.Combine(_root, "a"), recursive: true);
+        var progress = await NewScanner().ScanCollectionAsync(_collectionId, new[] { _root }, incrementalScan: true,
+            subtree: Path.Combine(_root, "a", "sub"));
+
+        Assert.Equal(2, progress.FilesRemoved);
+        Assert.Equal(0, await CountFiles("alpha"));
+        Assert.Equal(1, await CountFiles("bravo"));
+    }
+
+    [Fact]
+    public async Task SubtreeScan_WithRootOffline_KeepsItsIndexedEntries()
+    {
+        await InitCollection();
+        var nas = Path.Combine(_root, "nas");
+        Write(Path.Combine("nas", "a", "keepme.txt"));
+        await NewScanner().ScanCollectionAsync(_collectionId, new[] { nas });
+
+        Directory.Move(nas, nas + "-unplugged");
+        await NewScanner().ScanCollectionAsync(_collectionId, new[] { nas }, subtree: Path.Combine(nas, "a"));
+
+        Assert.Equal(1, await CountFiles("keepme"));
+    }
+
+    [Fact]
+    public async Task SubtreeScan_InsideExcludedFolder_Throws()
+    {
+        await InitCollection();
+        Write(Path.Combine("node_modules", "m", "x.js"));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => NewScanner().ScanCollectionAsync(
+            _collectionId, new[] { _root }, excludedDirectories: ["node_modules"], subtree: Path.Combine(_root, "node_modules", "m")));
+    }
+
+    // Junctions: unlike symlinks, they need no privilege on Windows.
+    [WindowsOnlyFact]
+    public async Task Scan_FollowsLinksButNotLoops()
+    {
+        await InitCollection();
+        var library = Path.Combine(_root, "library");
+        var elsewhere = Path.Combine(_root, "elsewhere");
+        Write(Path.Combine("library", "alpha.txt"));
+        Write(Path.Combine("elsewhere", "bravo.txt"));
+        Junction(Path.Combine(library, "loop"), library);
+        Junction(Path.Combine(library, "linked"), elsewhere);
+        Junction(Path.Combine(elsewhere, "back"), library);
+        try
+        {
+            var progress = await NewScanner().ScanCollectionAsync(_collectionId, new[] { library });
+
+            Assert.Equal(4, progress.FilesScanned); // library, alpha.txt, linked, linked/bravo.txt
+            Assert.Equal(1, await CountFiles("alpha"));
+            Assert.Equal(1, await CountFiles("bravo"));
+        }
+        finally
+        {
+            Directory.Delete(Path.Combine(library, "loop"));
+            Directory.Delete(Path.Combine(library, "linked"));
+            Directory.Delete(Path.Combine(elsewhere, "back"));
+        }
+    }
+
+    private static void Junction(string link, string target)
+    {
+        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            "cmd", $"/c mklink /J \"{link}\" \"{target}\"") { RedirectStandardOutput = true, UseShellExecute = false })!;
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    [Fact]
+    public async Task Scan_FindsAccentsTypedInDecomposedForm()
+    {
+        await InitCollection();
+        Write("\u00e9t\u00e9.txt");
+        await NewScanner().ScanCollectionAsync(_collectionId, new[] { _root });
+
+        Assert.Equal(1, await CountFiles("e\u0301te\u0301"));
+    }
+
+    [Fact]
     public async Task SubtreeScan_OutsideTheRoots_Throws()
     {
         await InitCollection();

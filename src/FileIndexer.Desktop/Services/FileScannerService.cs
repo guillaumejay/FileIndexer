@@ -50,12 +50,24 @@ public class FileScannerService
         {
             throw new InvalidOperationException("No paths configured for this collection");
         }
+        var excludedDirSet = new HashSet<string>(
+            excludedDirectories ?? Enumerable.Empty<string>(),
+            StringComparer.OrdinalIgnoreCase);
+        string? subtreeRoot = null;
         if (subtree != null)
         {
             var root = pathList.FirstOrDefault(r => PathHelper.IsSameOrUnder(subtree, r))
                 ?? throw new ArgumentException($"{subtree} is not inside the collection's folders", nameof(subtree));
             subtree = PathHelper.WithDiskCase(Path.GetFullPath(subtree), root);
             pathList = [subtree];
+            subtreeRoot = root;
+
+            var excludedName = Path.GetRelativePath(root, subtree).Split(Path.DirectorySeparatorChar)
+                .FirstOrDefault(excludedDirSet.Contains);
+            if (excludedName != null)
+            {
+                throw new ArgumentException($"{subtree} is excluded from the collection (\"{excludedName}\")", nameof(subtree));
+            }
         }
 
         if (Interlocked.CompareExchange(ref _running, 1, 0) != 0)
@@ -75,10 +87,6 @@ public class FileScannerService
             _logger.LogInformation("Starting scan for collection {CollectionId} with {PathCount} paths, Incremental: {Incremental}",
                 collectionId, pathList.Count, incrementalScan);
 
-            var excludedDirSet = new HashSet<string>(
-                excludedDirectories ?? Enumerable.Empty<string>(),
-                StringComparer.OrdinalIgnoreCase);
-
             // Path -> modified ticks of what the index holds. Entries are removed as they are found
             // on disk, so whatever is left at the end is no longer there.
             var notSeenYet = new ConcurrentDictionary<string, long>(
@@ -94,6 +102,10 @@ public class FileScannerService
                 if (Directory.Exists(rootPath))
                 {
                     allDirectories.AddRange(await Task.Run(() => EnumerateDirectories(rootPath, excludedDirSet, unverified, ct), ct));
+                }
+                else if (subtreeRoot != null && IsConfirmedDeleted(rootPath, subtreeRoot))
+                {
+                    _logger.LogInformation("{Path} was deleted: removing it from the index", rootPath);
                 }
                 else
                 {
@@ -170,6 +182,49 @@ public class FileScannerService
         _cts?.Cancel();
     }
 
+    // True when path is gone while root is reachable: its closest existing parent can be listed
+    // and does not hold it. Tells a deleted folder from an offline or unreadable one.
+    private static bool IsConfirmedDeleted(string path, string root)
+    {
+        if (!Directory.Exists(root)) return false;
+        while (PathHelper.IsStrictlyUnder(path, root))
+        {
+            var parent = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(parent))
+            {
+                try
+                {
+                    return !Directory.EnumerateFileSystemEntries(parent).Any(e => PathHelper.AreSame(e, path));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            }
+            path = parent;
+        }
+        return false;
+    }
+
+    // A folder to visit. RealPath is where it is once links are resolved; LinkedFrom holds the
+    // real location of every link followed to get there.
+    private readonly record struct PendingDirectory(string Path, string RealPath, string[] LinkedFrom);
+
+    // Where a link (symlink or junction) leads, or null for a plain folder or a broken link.
+    private static string? LinkTarget(DirectoryInfo directory)
+    {
+        if ((directory.Attributes & FileAttributes.ReparsePoint) == 0) return null;
+        try
+        {
+            return directory.ResolveLinkTarget(returnFinalTarget: true)?.FullName;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    // Links are followed, except those leading back to a folder being visited (endless loop).
     // Walks the tree manually so an excluded folder prunes its whole subtree, not just itself.
     private List<string> EnumerateDirectories(string rootPath, HashSet<string> excludedDirNames, ConcurrentBag<string> unverified, CancellationToken ct)
     {
@@ -181,21 +236,34 @@ public class FileScannerService
         };
 
         var dirs = new List<string>();
-        var pending = new Stack<string>();
-        pending.Push(rootPath);
+        var pending = new Stack<PendingDirectory>();
+        pending.Push(new(rootPath, LinkTarget(new DirectoryInfo(rootPath)) ?? Path.GetFullPath(rootPath), []));
 
         while (pending.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
-            var dir = pending.Pop();
+            var (dir, realPath, linkedFrom) = pending.Pop();
             dirs.Add(dir);
 
             try
             {
-                foreach (var sub in Directory.EnumerateDirectories(dir, "*", options))
+                foreach (var sub in new DirectoryInfo(dir).EnumerateDirectories("*", options))
                 {
-                    if (!excludedDirNames.Contains(Path.GetFileName(sub)))
-                        pending.Push(sub);
+                    if (excludedDirNames.Contains(sub.Name)) continue;
+
+                    var path = Path.Combine(dir, sub.Name);
+                    if (LinkTarget(sub) is not { } target)
+                    {
+                        pending.Push(new(path, Path.Combine(realPath, sub.Name), linkedFrom));
+                    }
+                    else if (linkedFrom.Append(realPath).Any(visited => PathHelper.IsSameOrUnder(visited, target)))
+                    {
+                        _logger.LogWarning("Skipped {Link}: it leads back to {Target}", path, target);
+                    }
+                    else
+                    {
+                        pending.Push(new(path, target, [.. linkedFrom, realPath]));
+                    }
                 }
             }
             catch (Exception ex)
